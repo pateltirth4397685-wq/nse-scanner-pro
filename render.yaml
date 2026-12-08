@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: nse-scanner
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python nse_scanner_app.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: NO_BROWSER
+        value: "1"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DHAN_CLIENT_ID
+        sync: false
+      - key: DHAN_PIN
+        sync: false
+      - key: DHAN_TOTP_SECRET
+        sync: false
+      - key: GAS_MAIL_URL
+        sync: false
+      - key: GAS_MAIL_KEY
+        sync: false

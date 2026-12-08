@@ -1,0 +1,9 @@
+# secrets / local data - NEVER commit
+dhan_token.json
+nse_users.db
+*.db
+.env
+__pycache__/
+*.pyc
+dhan_shared.json
+settings.env
