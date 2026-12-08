@@ -22,7 +22,7 @@ Stdlib only, no installs. Set HOST=127.0.0.1 to keep it PC-only.
 """
 import os, sys, json, time, hmac, hashlib, base64, struct, threading, getpass, webbrowser, smtplib, ssl, datetime as dt
 from email.message import EmailMessage
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -286,6 +286,8 @@ class _Cur:
 def _pg_parts(url):
     """postgresql://user:password@host:port/dbname?... -> parts. Works even when the password contains @ # / ? (not URL-escaped)."""
     from urllib.parse import unquote
+    if "://" not in url or "@" not in url:
+        raise ValueError("DATABASE_URL is not a real link. It must look like postgresql://user:password@host:5432/postgres - replace the placeholder text in settings.env, or delete the DATABASE_URL line to use the local file database.")
     rest = url.split("://", 1)[1]
     cred, _, hostpart = rest.rpartition("@")
     user, _, pw = cred.partition(":")
@@ -607,6 +609,54 @@ def otp_check(email, purpose, code):
         d.commit()
 
 
+# ---- Google Authenticator (TOTP) 2-step login. The secret is kept in the otps table as purpose "totp" (no schema change needed).
+_tfa_pending = {}     # uid -> (secret, expiry)   secret waiting for the user to confirm with a first code
+_tfa_used = {}        # (email, step) -> True     a code can be used only once
+
+
+def tfa_get(email):
+    with _dbl:
+        r = db().execute("select * from otps where email=? and purpose=?", (email, "totp")).fetchone()
+    return r["code"] if r else None
+
+
+def tfa_save(email, secret):
+    with _dbl:
+        d = db()
+        d.execute("insert into otps(email,purpose,code,salt,exp,tries,sent) values(?,?,?,?,?,0,?) on conflict(email,purpose) do update set code=excluded.code,salt=excluded.salt,exp=excluded.exp,tries=0,sent=excluded.sent",
+                  (email, "totp", secret, "", 9999999999, 0))
+        d.commit()
+
+
+def tfa_clear(email):
+    with _dbl:
+        d = db()
+        d.execute("delete from otps where email=? and purpose=?", (email, "totp"))
+        d.commit()
+
+
+def tfa_ok(secret, code):
+    code = "".join(ch for ch in str(code) if ch.isdigit())
+    if len(code) != 6:
+        return False
+    now = time.time()
+    for off in (-30, 0, 30):
+        if hmac.compare_digest(_totp(secret, now + off), code):
+            return True
+    return False
+
+
+def tfa_qr(email, secret):
+    uri = "otpauth://totp/NSE%20Scanner:" + quote(email) + "?secret=" + secret + "&issuer=NSE%20Scanner&digits=6&period=30"
+    svg = ""
+    try:
+        import segno
+        svg = segno.make(uri, error="m").svg_inline(scale=5, border=2, dark="#000", light="#fff")
+    except Exception:
+        pass
+    return uri, svg
+
+
 def _dhan_auto():
     return bool(CID and ((PIN and TSEC) or _tk["tok"]))
 
@@ -708,19 +758,31 @@ def auth_api(path, j, tok, ip):
             return 403, {"code": r["status"], "error": "Your access was %s by the admin." % r["status"]}
         if r["until"] and r["until"] < time.time():
             return 403, {"code": "expired", "error": "Your access period has ended. Ask the admin to renew it."}
+        if LOGIN_OTP and r["role"] != "admin" and tfa_get(e):
+            return 200, {"ok": True, "otp": True, "mode": "totp"}
         if LOGIN_OTP and r["role"] != "admin":
             try:
                 sent = otp_send(e, "login")
             except ValueError:
                 sent = False      # a code was sent a few seconds ago - the user can still type it
-            return 200, {"ok": True, "otp": True, "mailed": sent}
+            return 200, {"ok": True, "otp": True, "mode": "email", "mailed": sent}
         return _session(d, r)
     if path == "/auth/login2":
         e = _email(j)
         if _fails("login|" + e) >= 5 or _fails("loginip|" + ip) >= 30:
             return 429, {"error": "Too many wrong attempts. Wait 15 minutes."}
+        sec = tfa_get(e)
         try:
-            otp_check(e, "login", j.get("otp", ""))
+            if sec:
+                code = str(j.get("otp", ""))
+                step = int(time.time() // 30)
+                if not tfa_ok(sec, code) or _tfa_used.get((e, code)):
+                    raise ValueError("Wrong code from Google Authenticator")
+                _tfa_used[(e, code)] = True
+                for k in [k for k in _tfa_used if k[0] == e and len(_tfa_used) > 500]:
+                    _tfa_used.pop(k, None)
+            else:
+                otp_check(e, "login", j.get("otp", ""))
         except ValueError as ex:
             _fail_add("login|" + e)
             _fail_add("loginip|" + ip)
@@ -729,7 +791,10 @@ def auth_api(path, j, tok, ip):
             r = d.execute("select * from users where email=?", (e,)).fetchone()
         if not r or not r["verified"] or r["status"] != "approved" or (r["until"] and r["until"] < time.time()):
             return 403, {"error": "Access not allowed"}
-        return _session(d, r)
+        st, out = _session(d, r)
+        if st == 200 and not sec:
+            out["need2fa"] = True
+        return st, out
     if path == "/auth/_unused":
         t = secrets.token_urlsafe(32)
         with _dbl:
@@ -738,6 +803,23 @@ def auth_api(path, j, tok, ip):
             d.execute("delete from sessions where exp<?", (time.time(),))
             d.commit()
         return 200, {"ok": True, "token": t, "email": r["email"], "role": r["role"], "dhan_auto": _dhan_auto()}
+    if path in ("/auth/2fa/new", "/auth/2fa/confirm"):
+        u = user_from_token(tok)
+        if not u:
+            return 401, {"error": "login required"}
+        if path == "/auth/2fa/new":
+            sec = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+            _tfa_pending[u["id"]] = (sec, time.time() + 900)
+            uri, svg = tfa_qr(u["email"], sec)
+            return 200, {"ok": True, "secret": sec, "uri": uri, "svg": svg}
+        pend = _tfa_pending.get(u["id"])
+        if not pend or pend[1] < time.time():
+            return 400, {"error": "Setup expired - start again"}
+        if not tfa_ok(pend[0], j.get("code", "")):
+            return 400, {"error": "Wrong code. Check the code in Google Authenticator and try again."}
+        tfa_save(u["email"], pend[0])
+        _tfa_pending.pop(u["id"], None)
+        return 200, {"ok": True}
     if path == "/auth/logout":
         if tok:
             with _dbl:
@@ -824,6 +906,7 @@ def admin_api(path, j, me):
             rows = [dict(id=r["id"], email=r["email"], role=r["role"], status=r["status"], verified=r["verified"], created=r["created"], last_login=r["last_login"], until=r["until"])
                     for r in d.execute("select * from users order by (status='pending' and verified=1) desc, created desc")]
         for u in rows:
+            u["tfa"] = bool(tfa_get(u["email"]))
             for pur in ("login", "reset", "verify"):
                 o = _otp_plain.get((u["email"], pur))
                 if o and o[1] > time.time():
@@ -845,7 +928,10 @@ def admin_api(path, j, me):
             elif act in ("reject", "block"):
                 d.execute("update users set status=? where id=?", ("rejected" if act == "reject" else "blocked", uid))
                 d.execute("delete from sessions where uid=?", (uid,))
+            elif act == "reset2fa":
+                d.execute("delete from otps where email=? and purpose=?", (r["email"], "totp"))
             elif act == "delete":
+                d.execute("delete from otps where email=? and purpose=?", (r["email"], "totp"))
                 d.execute("delete from sessions where uid=?", (uid,))
                 d.execute("delete from users where id=?", (uid,))
             elif act == "make_admin" and r["verified"]:
@@ -928,9 +1014,9 @@ function draw(){$("login").style.display="none";$("main").style.display="";$("me
  const sg=u=>!u.verified?'<span class="sg">UNVERIFIED</span>':u.status=="approved"?'<span class="sg a">APPROVED</span>':u.status=="pending"?'<span class="sg p">PENDING</span>':'<span class="sg b">'+u.status.toUpperCase()+'</span>';
  const bt=(u,a,t,k)=>`<button data-a="${a}|${u.id}" class="${k||""}">${SURE==a+"|"+u.id?"Sure?":t}</button>`;
  $("err").innerHTML=ERR?'<div class="err">'+esc(ERR)+'</div>':"";
- $("list").innerHTML=L.length?L.map(u=>{const adm=u.role=="admin",self=u.email==ME;return`<div class="card"><div class="row" style="justify-content:space-between"><div style="min-width:0"><b style="word-break:break-all">${esc(u.email)}</b> ${adm?'<span class="sg a">ADMIN</span>':""}<div class="mu">Registered ${dt(u.created)} · Last login ${dt(u.last_login)}${u.until?" · Access until "+dt(u.until):""}</div>${u.otp?'<div style="margin-top:4px;color:#fde68a">Mail not sent - give this '+esc(u.otp_for||'')+' code to the user: <b style="font-size:16px;letter-spacing:.15em">'+esc(u.otp)+'</b></div>':""}</div>${sg(u)}</div>
+ $("list").innerHTML=L.length?L.map(u=>{const adm=u.role=="admin",self=u.email==ME;return`<div class="card"><div class="row" style="justify-content:space-between"><div style="min-width:0"><b style="word-break:break-all">${esc(u.email)}</b> ${adm?'<span class="sg a">ADMIN</span>':""}${u.tfa?' <span class="sg a">2FA ✓</span>':""}<div class="mu">Registered ${dt(u.created)} · Last login ${dt(u.last_login)}${u.until?" · Access until "+dt(u.until):""}</div>${u.otp?'<div style="margin-top:4px;color:#fde68a">Mail not sent - give this '+esc(u.otp_for||'')+' code to the user: <b style="font-size:16px;letter-spacing:.15em">'+esc(u.otp)+'</b></div>':""}</div>${sg(u)}</div>
 <div class="row" style="margin-top:8px">${adm?(self?'<span class="mu">This is you</span>':bt(u,"make_user","Make normal user")):
- (u.verified?`<input data-d="${u.id}" type="number" min="0" placeholder="days (blank = unlimited)" style="width:170px">`+(u.status=="approved"?bt(u,"approve","Set period"):bt(u,"approve","✓ Approve","ok"))+(u.status=="pending"?bt(u,"reject","✕ Reject"):"")+(u.status=="approved"?bt(u,"block","Block","dn")+bt(u,"make_admin","Make admin"):""):'<span class="mu">Has not verified e-mail yet</span>')+(self?"":bt(u,"delete","Delete","dn"))}</div></div>`}).join(""):'<div class="card mu" style="text-align:center">No users here.</div>'}
+ (u.verified?`<input data-d="${u.id}" type="number" min="0" placeholder="days (blank = unlimited)" style="width:170px">`+(u.status=="approved"?bt(u,"approve","Set period"):bt(u,"approve","✓ Approve","ok"))+(u.status=="pending"?bt(u,"reject","✕ Reject"):"")+(u.status=="approved"?bt(u,"block","Block","dn")+bt(u,"make_admin","Make admin"):""):'<span class="mu">Has not verified e-mail yet</span>')+(u.tfa&&!adm?bt(u,"reset2fa","Reset 2FA"):"")+(self?"":bt(u,"delete","Delete","dn"))}</div></div>`}).join(""):'<div class="card mu" style="text-align:center">No users here.</div>'}
 $("go").onclick=async()=>{ $("go").disabled=true;try{const{s,j}=await api("/auth/login",{email:$("e").value.trim(),password:$("p").value});if(s!=200){showLogin(j.error||"Login failed");return}
  if(j.role!="admin"){await api("/auth/logout",{});T="";showLogin("This page is for admins only");return}T=j.token;ME=j.email;try{sessionStorage.setItem("admt",T);sessionStorage.setItem("adme",ME)}catch(_){}await load()}catch(_){showLogin("Cannot reach the helper — is it running?")}finally{$("go").disabled=false}};
 $("p").onkeydown=e=>{if(e.key=="Enter")$("go").click()};$("rf").onclick=load;$("q").oninput=e=>{Q=e.target.value.trim();draw()};
